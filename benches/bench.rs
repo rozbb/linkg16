@@ -231,6 +231,7 @@ fn bench_link(c: &mut Criterion) {
                     (&vk_single2, &prepared_input_single2),
                     (&vk_double, &prepared_input_double)
                 ],
+                num_hidden_inputs,
             )
             .unwrap())
         })

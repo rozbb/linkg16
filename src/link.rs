@@ -21,16 +21,14 @@ pub struct LinkedProof<E: PairingEngine> {
 }
 
 impl<E: PairingEngine> LinkedProof<E> {
-    /// Returns whether every per-row vector in this proof has exactly `num_rows` entries
-    fn has_num_rows(&self, num_rows: usize) -> bool {
-        self.mdleq_proof.coms.len() == num_rows
+    /// Returns whether every per-row vector in this proof has exactly `num_rows` entries, and the
+    /// proof hides exactly `num_common_inputs` inputs
+    fn has_shape(&self, num_rows: usize, num_common_inputs: usize) -> bool {
+        self.mdleq_proof.resp.0.len() == num_common_inputs
+            && self.mdleq_proof.coms.len() == num_rows
             && self.mdleq_proof.resp.1.len() == num_rows
             && self.blinded_wires.len() == num_rows
             && self.blinded_proofs.len() == num_rows
-    }
-
-    fn num_hidden_inputs(&self) -> usize {
-        self.mdleq_proof.resp.0.len()
     }
 }
 
@@ -52,15 +50,23 @@ where
 }
 
 /// Verify linked Groth16 proofs, given a linkage proof, the proofs' CRSs, and the proofs' prepared
-/// public inputs. Returns `Ok(false)` if `proof` does not contain exactly one subproof per element
-/// of `data`.
+/// public inputs.
+///
+/// `num_common_inputs` is the number of hidden common inputs the verifier expects, i.e., the length
+/// of the `common_inputs` given to the prover. This MUST NOT be taken from the prover. The prepared
+/// inputs in `data` must cover only the public inputs that come after the common ones.
+///
+/// Returns `Ok(false)` if `proof` does not contain exactly one subproof per element of `data`, or
+/// does not have exactly `num_common_inputs` hidden inputs. Returns an error if a verifying key in
+/// `data` has fewer than `num_common_inputs` public inputs.
 pub fn verify_link<E: PairingEngine>(
     proof: &LinkedProof<E>,
     data: &[(&VerifyingKey<E>, &E::G1Projective)],
+    num_common_inputs: usize,
 ) -> Result<bool, SynthesisError> {
     // Make a new transcript and call `verify_link_wt`
     let mut transcript = Transcript::new(b"toplevel LinkG16");
-    verify_link_wt(&mut transcript, proof, data)
+    verify_link_wt(&mut transcript, proof, data, num_common_inputs)
 }
 
 /// Link Groth16 proofs, given a list of common inputs as well as a list of the underlying proofs
@@ -145,21 +151,39 @@ where
 
 /// Verify linked Groth16 proofs, given a linkage proof, the proofs' CRSs, and the proofs' prepared
 /// public inputs. This takes a `Transcript` parameter, meaning it can be used as a subprotocol
-/// inside a larger noninteractive protocol. Returns `Ok(false)` if `proof` does not contain exactly
-/// one subproof per element of `data`.
+/// inside a larger noninteractive protocol.
+///
+/// `num_common_inputs` is the number of hidden common inputs the verifier expects, i.e., the length
+/// of the `common_inputs` given to the prover. This MUST NOT be taken from the prover. The prepared
+/// inputs in `data` must cover only the public inputs that come after the common ones.
+///
+/// Returns `Ok(false)` if `proof` does not contain exactly one subproof per element of `data`, or
+/// does not have exactly `num_common_inputs` hidden inputs. Returns an error if a verifying key in
+/// `data` has fewer than `num_common_inputs` public inputs.
 pub fn verify_link_wt<E: PairingEngine>(
     transcript: &mut Transcript,
     proof: &LinkedProof<E>,
     data: &[(&VerifyingKey<E>, &E::G1Projective)],
+    num_common_inputs: usize,
 ) -> Result<bool, SynthesisError> {
-    // Check that the proof has exactly one of everything per row of verifier data. The proof is
-    // untrusted, so the expected number of rows MUST come from `data`. The checks below zip these
-    // vectors together, so if any were too short, some rows would silently go unchecked.
-    if !proof.has_num_rows(data.len()) {
-        return Ok(false);
+    // Check that every circuit has enough public inputs. gamma_abc_g1 has 1 extra element, for the
+    // constant term.
+    if data
+        .iter()
+        .any(|(vk, _)| vk.ark_pvk.vk.gamma_abc_g1.len() <= num_common_inputs)
+    {
+        return Err(SynthesisError::MalformedVerifyingKey);
     }
 
-    let num_common_inputs = proof.num_hidden_inputs();
+    // Check that the proof has exactly one of everything per row of verifier data, and one response
+    // per common input. The proof is untrusted, so the expected sizes MUST come from the verifier:
+    //   * The checks below zip the per-row vectors together, so if any were too short, some rows
+    //     would silently go unchecked.
+    //   * If the prover could pick the number of common inputs, it could treat inputs that the
+    //     verifier thinks are public as hidden ones, and add arbitrary values to them.
+    if !proof.has_shape(data.len(), num_common_inputs) {
+        return Ok(false);
+    }
 
     let LinkedProof {
         mdleq_proof,
@@ -476,6 +500,7 @@ mod tests {
                 (&vk_single2, &prepared_input_single2),
                 (&vk_double, &prepared_input_double)
             ],
+            num_hidden_inputs,
         )
         .unwrap());
     }
@@ -543,7 +568,7 @@ mod tests {
             };
             serialization_roundtrip(&mut forged_proof);
 
-            assert!(!verify_link(&forged_proof, &data).unwrap());
+            assert!(!verify_link(&forged_proof, &data, num_hidden_inputs).unwrap());
         }
     }
 
@@ -567,11 +592,11 @@ mod tests {
 
         let data = [(&vk, &input1), (&vk, &input2)];
         let link_proof = link(&mut rng, &[(&vk, &proof1), (&vk, &proof2)], &[x]);
-        assert!(verify_link(&link_proof, &data).unwrap());
+        assert!(verify_link(&link_proof, &data, 1).unwrap());
 
         // The verifier's row count must match the proof's
-        assert!(!verify_link(&link_proof, &data[..1]).unwrap());
-        assert!(!verify_link(&link_proof, &[]).unwrap());
+        assert!(!verify_link(&link_proof, &data[..1], 1).unwrap());
+        assert!(!verify_link(&link_proof, &[], 1).unwrap());
 
         // Try every wrong length for each per-row vector, leaving the others intact
         macro_rules! check_wrong_lens {
@@ -582,7 +607,7 @@ mod tests {
                     let last = v.last().unwrap().clone();
                     v.resize(len, last);
                     assert!(
-                        !verify_link(&bad_proof, &data).unwrap(),
+                        !verify_link(&bad_proof, &data, 1).unwrap(),
                         "accepted {} of length {}",
                         stringify!($($field)+),
                         len,
@@ -594,5 +619,48 @@ mod tests {
         check_wrong_lens!(mdleq_proof.resp.1);
         check_wrong_lens!(blinded_wires);
         check_wrong_lens!(blinded_proofs);
+    }
+
+    /// Tests that the prover cannot choose the number of hidden inputs. If it could, it could shift
+    /// the public inputs by treating them as hidden.
+    #[test]
+    fn test_wrong_num_common_inputs_rejected() {
+        let mut rng = ark_std::test_rng();
+
+        // Prove w * x = y, where x is hidden and y is public
+        let (x, w) = (Fr::from(1337u32), Fr::from(2u32));
+        let y = x * w;
+        let circuit = ProductCircuit { x, w };
+        let pk = generate_random_parameters::<F, _, _>(circuit.clone(), &mut rng).unwrap();
+        let vk = pk.verifying_key();
+        let proof = create_random_proof(circuit, &pk, &mut rng).unwrap();
+        let prover_data = [(&vk, &proof)];
+
+        // Sanity check: the honest proof verifies wrt y, and does not verify wrt some other y
+        let wrong_y = Fr::from(999u32);
+        let input = prepare_inputs(&vk, &[y]).unwrap();
+        let wrong_input = prepare_inputs(&vk, &[wrong_y]).unwrap();
+        let honest_proof = link(&mut rng, &prover_data, &[x]);
+        assert!(verify_link(&honest_proof, &[(&vk, &input)], 1).unwrap());
+        assert!(!verify_link(&honest_proof, &[(&vk, &wrong_input)], 1).unwrap());
+
+        // Attack: claim that y is also hidden, and use it to cancel out the verifier's wrong_y
+        let forged_proof = link(&mut rng, &prover_data, &[x, y - wrong_y]);
+        assert!(!verify_link(&forged_proof, &[(&vk, &wrong_input)], 1).unwrap());
+
+        // Any other number of hidden inputs is rejected without panicking, even if it's more than
+        // the circuit has
+        for num_hidden_inputs in [0, 2, 3, 100] {
+            let mut bad_proof = honest_proof.clone();
+            bad_proof
+                .mdleq_proof
+                .resp
+                .0
+                .resize(num_hidden_inputs, Fr::zero());
+            assert!(!verify_link(&bad_proof, &[(&vk, &input)], 1).unwrap());
+        }
+
+        // The circuit has 2 public inputs, so it's an error for the verifier to expect 3 hidden ones
+        assert!(verify_link(&honest_proof, &[(&vk, &input)], 3).is_err());
     }
 }

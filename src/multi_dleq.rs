@@ -128,8 +128,8 @@ where
 
     // Make sure the number of w's matches the number g's in each gg
     let t = rps.len();
-    for gg in ggg {
-        assert_eq!(t, gg.len());
+    if ggg.iter().any(|gg| gg.len() != t) {
+        return false;
     }
 
     transcript.append_u64(b"k", k as u64);
