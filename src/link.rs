@@ -21,8 +21,12 @@ pub struct LinkedProof<E: PairingEngine> {
 }
 
 impl<E: PairingEngine> LinkedProof<E> {
-    fn num_linked_proofs(&self) -> usize {
-        self.mdleq_proof.resp.1.len()
+    /// Returns whether every per-row vector in this proof has exactly `num_rows` entries
+    fn has_num_rows(&self, num_rows: usize) -> bool {
+        self.mdleq_proof.coms.len() == num_rows
+            && self.mdleq_proof.resp.1.len() == num_rows
+            && self.blinded_wires.len() == num_rows
+            && self.blinded_proofs.len() == num_rows
     }
 
     fn num_hidden_inputs(&self) -> usize {
@@ -48,7 +52,8 @@ where
 }
 
 /// Verify linked Groth16 proofs, given a linkage proof, the proofs' CRSs, and the proofs' prepared
-/// public inputs.
+/// public inputs. Returns `Ok(false)` if `proof` does not contain exactly one subproof per element
+/// of `data`.
 pub fn verify_link<E: PairingEngine>(
     proof: &LinkedProof<E>,
     data: &[(&VerifyingKey<E>, &E::G1Projective)],
@@ -140,17 +145,21 @@ where
 
 /// Verify linked Groth16 proofs, given a linkage proof, the proofs' CRSs, and the proofs' prepared
 /// public inputs. This takes a `Transcript` parameter, meaning it can be used as a subprotocol
-/// inside a larger noninteractive protocol.
+/// inside a larger noninteractive protocol. Returns `Ok(false)` if `proof` does not contain exactly
+/// one subproof per element of `data`.
 pub fn verify_link_wt<E: PairingEngine>(
     transcript: &mut Transcript,
     proof: &LinkedProof<E>,
     data: &[(&VerifyingKey<E>, &E::G1Projective)],
 ) -> Result<bool, SynthesisError> {
-    let num_proofs = proof.num_linked_proofs();
-    let num_common_inputs = proof.num_hidden_inputs();
+    // Check that the proof has exactly one of everything per row of verifier data. The proof is
+    // untrusted, so the expected number of rows MUST come from `data`. The checks below zip these
+    // vectors together, so if any were too short, some rows would silently go unchecked.
+    if !proof.has_num_rows(data.len()) {
+        return Ok(false);
+    }
 
-    // Check that the data we're getting matches the number of Groth16 proofs wrapped
-    assert_eq!(data.len(), num_proofs);
+    let num_common_inputs = proof.num_hidden_inputs();
 
     let LinkedProof {
         mdleq_proof,
@@ -202,13 +211,15 @@ mod tests {
         PRFGadget, PRF,
     };
     use ark_ec::PairingEngine;
-    use ark_ff::{BigInteger, Field, PrimeField};
+    use ark_ff::{BigInteger, Field, PrimeField, Zero};
     use ark_r1cs_std::{
         alloc::AllocVar, bits::ToBytesGadget, eq::EqGadget, fields::fp::FpVar, uint8::UInt8,
     };
     use ark_relations::{
-        ns,
-        r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, ToConstraintField},
+        lc, ns,
+        r1cs::{
+            ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, ToConstraintField, Variable,
+        },
     };
     type Fr = <F as PairingEngine>::Fr;
 
@@ -467,5 +478,121 @@ mod tests {
             ],
         )
         .unwrap());
+    }
+
+    /// A circuit with one public input `x` and the contradictory constraint `w * 0 = 1`. No valid
+    /// Groth16 proof exists for this circuit.
+    struct UnsatisfiableCircuit;
+
+    impl<ConstraintF: PrimeField> ConstraintSynthesizer<ConstraintF> for UnsatisfiableCircuit {
+        fn generate_constraints(
+            self,
+            cs: ConstraintSystemRef<ConstraintF>,
+        ) -> Result<(), SynthesisError> {
+            cs.new_input_variable(|| Ok(ConstraintF::one()))?;
+            let w = cs.new_witness_variable(|| Ok(ConstraintF::one()))?;
+            cs.enforce_constraint(lc!() + w, lc!(), lc!() + Variable::One)
+        }
+    }
+
+    /// A small circuit with public inputs `x, y`, proving knowledge of `w` such that `w * x = y`
+    #[derive(Clone)]
+    struct ProductCircuit<ConstraintF: Field> {
+        x: ConstraintF,
+        w: ConstraintF,
+    }
+
+    impl<ConstraintF: PrimeField> ConstraintSynthesizer<ConstraintF> for ProductCircuit<ConstraintF> {
+        fn generate_constraints(
+            self,
+            cs: ConstraintSystemRef<ConstraintF>,
+        ) -> Result<(), SynthesisError> {
+            let x = cs.new_input_variable(|| Ok(self.x))?;
+            let y = cs.new_input_variable(|| Ok(self.x * self.w))?;
+            let w = cs.new_witness_variable(|| Ok(self.w))?;
+            cs.enforce_constraint(lc!() + w, lc!() + x, lc!() + y)
+        }
+    }
+
+    /// Tests that a linkage proof containing no Groth16 subproofs is rejected when the verifier
+    /// expects some. The circuit here is unsatisfiable, so acceptance would be a soundness break.
+    #[test]
+    fn test_missing_subproofs_rejected() {
+        let mut rng = ark_std::test_rng();
+        let zero_g1 = <F as PairingEngine>::G1Projective::zero();
+
+        let vk = generate_random_parameters::<F, _, _>(UnsatisfiableCircuit, &mut rng)
+            .unwrap()
+            .verifying_key();
+        let prepared_input = prepare_inputs(&vk, &[]).unwrap();
+
+        for (num_rows, num_hidden_inputs) in [(1, 0), (1, 1), (3, 1)] {
+            let data = vec![(&vk, &prepared_input); num_rows];
+
+            // Every element of the DLEQ proof is 0, so it is valid for any challenge
+            let mut forged_proof = LinkedProof::<F> {
+                mdleq_proof: MultiDleqProof {
+                    coms: vec![zero_g1; num_rows],
+                    resp: (
+                        vec![Fr::zero(); num_hidden_inputs],
+                        vec![Fr::zero(); num_rows],
+                    ),
+                },
+                blinded_proofs: Vec::new(),
+                blinded_wires: vec![zero_g1; num_rows],
+            };
+            serialization_roundtrip(&mut forged_proof);
+
+            assert!(!verify_link(&forged_proof, &data).unwrap());
+        }
+    }
+
+    /// Tests that every per-row vector in a linkage proof must have exactly as many entries as the
+    /// verifier has rows
+    #[test]
+    fn test_wrong_row_count_rejected() {
+        let mut rng = ark_std::test_rng();
+
+        // Make two proofs that share the hidden input x
+        let x = Fr::from(1337u32);
+        let (w1, w2) = (Fr::from(2u32), Fr::from(3u32));
+        let circuit1 = ProductCircuit { x, w: w1 };
+        let circuit2 = ProductCircuit { x, w: w2 };
+        let pk = generate_random_parameters::<F, _, _>(circuit1.clone(), &mut rng).unwrap();
+        let vk = pk.verifying_key();
+        let proof1 = create_random_proof(circuit1, &pk, &mut rng).unwrap();
+        let proof2 = create_random_proof(circuit2, &pk, &mut rng).unwrap();
+        let input1 = prepare_inputs(&vk, &[x * w1]).unwrap();
+        let input2 = prepare_inputs(&vk, &[x * w2]).unwrap();
+
+        let data = [(&vk, &input1), (&vk, &input2)];
+        let link_proof = link(&mut rng, &[(&vk, &proof1), (&vk, &proof2)], &[x]);
+        assert!(verify_link(&link_proof, &data).unwrap());
+
+        // The verifier's row count must match the proof's
+        assert!(!verify_link(&link_proof, &data[..1]).unwrap());
+        assert!(!verify_link(&link_proof, &[]).unwrap());
+
+        // Try every wrong length for each per-row vector, leaving the others intact
+        macro_rules! check_wrong_lens {
+            ($($field:tt)+) => {
+                for len in [0, 1, 3] {
+                    let mut bad_proof = link_proof.clone();
+                    let v = &mut bad_proof.$($field)+;
+                    let last = v.last().unwrap().clone();
+                    v.resize(len, last);
+                    assert!(
+                        !verify_link(&bad_proof, &data).unwrap(),
+                        "accepted {} of length {}",
+                        stringify!($($field)+),
+                        len,
+                    );
+                }
+            };
+        }
+        check_wrong_lens!(mdleq_proof.coms);
+        check_wrong_lens!(mdleq_proof.resp.1);
+        check_wrong_lens!(blinded_wires);
+        check_wrong_lens!(blinded_proofs);
     }
 }

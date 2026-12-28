@@ -110,6 +110,7 @@ where
     G: Group + CanonicalSerialize + CanonicalDeserialize,
 {
     let (rps, sps) = &proof.resp;
+    let coms = &proof.coms;
 
     // Domain-separate this protocol
     transcript.append_message(b"dom-sep", DOMAIN_STR);
@@ -119,6 +120,12 @@ where
     assert_eq!(k, ggg.len());
     assert_eq!(k, hh.len());
 
+    // Make sure the proof has a commitment and response for every row. Otherwise the zip below would
+    // silently skip rows. This is not an assert because the proof is untrusted.
+    if coms.len() != k || sps.len() != k {
+        return false;
+    }
+
     // Make sure the number of w's matches the number g's in each gg
     let t = rps.len();
     for gg in ggg {
@@ -127,8 +134,6 @@ where
 
     transcript.append_u64(b"k", k as u64);
     transcript.append_u64(b"t", t as u64);
-
-    let coms = &proof.coms;
 
     // Update the transcript
     transcript.append_serializable(b"uu", uu);
